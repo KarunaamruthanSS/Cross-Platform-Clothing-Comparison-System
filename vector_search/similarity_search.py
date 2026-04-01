@@ -16,9 +16,11 @@ from typing import Optional
 import numpy as np
 
 from features.cnn_features import CNNFeatureExtractor
+from features.color_features import dominant_color_from_text, extract_dominant_color
 from features.feature_fusion import extract_fused_embedding
 from models.text_encoder import TextEncoder
 from utils.db_utils import init_db, get_product_by_id
+from utils.image_utils import load_image
 from vector_search.faiss_index import FaissIndex
 
 logger = logging.getLogger(__name__)
@@ -94,18 +96,43 @@ class SimilaritySearch:
         """
         extractor = self._get_cnn_extractor()
         query_vec = extract_fused_embedding(image_path, extractor)
+        query_image = load_image(image_path)
+        query_color, color_conf = extract_dominant_color(query_image)
 
-        faiss_results = self._faiss.search(query_vec, k)  # [(product_id, score), ...]
+        # Recall-first: overfetch candidates, then rerank with color agreement.
+        # This improves exact color matching without requiring model retraining.
+        pool = max(k * 5, 60)
+        faiss_results = self._faiss.search(query_vec, pool)  # [(product_id, score), ...]
 
         results = []
         for product_id, score in faiss_results:
             record = get_product_by_id(self._conn, product_id)
             if record:
-                record["similarity_score"] = float(score)
+                title = record.get("product_title") or ""
+                brand = record.get("brand") or ""
+                text_color = dominant_color_from_text(f"{title} {brand}")
+
+                # Confidence-gated color rerank:
+                # - boost exact color matches
+                # - slightly penalize clear mismatches
+                boost = 0.0
+                if query_color != "unknown" and color_conf >= 0.35:
+                    if text_color == query_color:
+                        boost = 0.08
+                    elif text_color != "unknown":
+                        boost = -0.04
+
+                record["similarity_score"] = float(score + boost)
+                record["base_similarity_score"] = float(score)
+                record["query_dominant_color"] = query_color
                 results.append(record)
 
         results.sort(key=lambda r: r["similarity_score"], reverse=True)
-        return results
+
+        # Respect the public contract: always return at most k results even
+        # when FAISS overfetching is used for reranking quality.
+        k_actual = max(0, k)
+        return results[:k_actual]
 
     def search_by_text(self, query: str, k: int = 20) -> list[dict]:
         """Search by text description using TF-IDF cosine similarity.
