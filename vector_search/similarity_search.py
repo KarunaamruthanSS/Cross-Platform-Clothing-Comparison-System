@@ -128,7 +128,11 @@ class SimilaritySearch:
                 results.append(record)
 
         results.sort(key=lambda r: r["similarity_score"], reverse=True)
-        return results
+
+        # Respect the public contract: always return at most k results even
+        # when FAISS overfetching is used for reranking quality.
+        k_actual = max(0, k)
+        return results[:k_actual]
 
     def search_by_text(self, query: str, k: int = 20) -> list[dict]:
         """Search by text description using TF-IDF cosine similarity.
